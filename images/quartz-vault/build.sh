@@ -8,7 +8,7 @@
 # home and the caddy startup probe dies, #124), pre-build passes, quartz build
 # into $SITE/builds/<hash>, then an atomic $SITE/current symlink swap. A
 # failed ls-remote, a failed clone, a missing root index or a failed build
-# leaves the previous site up; the error goes to the pod logs.
+# leaves the previous site up; the error and its stderr go to the pod logs.
 #
 # Required env (set by the chart):
 #   VAULT_REPOS  space-separated name=url pairs, e.g.
@@ -30,8 +30,34 @@ ROOT_VAULT="${ROOT_INDEX_VAULT:-hub}"
 SITE="${VAULT_SITE:-/site}"
 SRC="$SITE/src"
 BUILDS="$SITE/builds"
+# stderr of the most recent ls-remote. Captured to a file (never merged into
+# the sha: ssh can print warnings on success) and printed only on failure.
+# Lives next to $BUILDS, which is writable and outside the served tree.
+ERRF="$SITE/.ls-remote.err"
 
 mkdir -p "$BUILDS"
+
+report_err() {
+  # Print the stderr captured by the last failed ls-remote, one indented line
+  # each, labeled with "$1" (pass "" for no label). Anything that looks like
+  # URL userinfo (user:pass@ or token@) is redacted before it reaches the
+  # log; ssh never prints key material and GIT_SSH_COMMAND is never echoed,
+  # so URL userinfo is the only credential that can appear in git's stderr.
+  # The file is truncated afterwards so a later failure cannot reprint it.
+  sed -i 's#://[^/@]*@#://<redacted>@#g' "$ERRF" 2>/dev/null || true
+  if [ -s "$ERRF" ]; then
+    while IFS= read -r line; do
+      if [ -n "$1" ]; then
+        printf '    %s: %s\n' "$1" "$line"
+      else
+        printf '    %s\n' "$line"
+      fi
+    done < "$ERRF"
+  else
+    echo "    (no stderr captured)"
+  fi
+  : > "$ERRF"
+}
 
 if [ -n "${VAULT_REPOS:-}" ]; then
   # Multi-vault: one dir per vault repo under $SRC; composite of every vault's
@@ -43,8 +69,18 @@ if [ -n "${VAULT_REPOS:-}" ]; then
     for pair in $VAULT_REPOS; do
       name="${pair%%=*}"
       url="${pair#*=}"
-      if ! sha=$(git ls-remote "$url" "refs/heads/$BRANCH" 2>/dev/null | cut -f1) || [ -z "$sha" ]; then
+      # No pipe between ls-remote and cut: /bin/sh offers no pipefail, and a
+      # pipe would make cut's exit status stand in for git's. ls-remote runs
+      # alone so its own status decides, then the sha is cut from $out.
+      if ! out=$(git ls-remote "$url" "refs/heads/$BRANCH" 2>"$ERRF"); then
         echo "ls-remote failed for $name; retrying in ${POLL_SECONDS}s"
+        report_err "$name"
+        ok=0
+        break
+      fi
+      sha=$(printf '%s\n' "$out" | cut -f1)
+      if [ -z "$sha" ]; then
+        echo "no refs/heads/$BRANCH on $name (ls-remote ok, branch missing); retrying in ${POLL_SECONDS}s"
         ok=0
         break
       fi
@@ -121,12 +157,19 @@ else
   REPO="${VAULT_REPO:?VAULT_REPOS or VAULT_REPO must be set}"
   last=""
   while true; do
-    if ! sha=$(git ls-remote "$REPO" "refs/heads/$BRANCH" 2>/dev/null | cut -f1); then
+    if ! out=$(git ls-remote "$REPO" "refs/heads/$BRANCH" 2>"$ERRF"); then
       echo "ls-remote failed; retrying in ${POLL_SECONDS}s"
+      report_err ""
       sleep "$POLL_SECONDS"
       continue
     fi
-    if [ -n "$sha" ] && [ "$sha" != "$last" ]; then
+    sha=$(printf '%s\n' "$out" | cut -f1)
+    if [ -z "$sha" ]; then
+      echo "ls-remote ok but no refs/heads/$BRANCH found (branch missing); retrying in ${POLL_SECONDS}s"
+      sleep "$POLL_SECONDS"
+      continue
+    fi
+    if [ "$sha" != "$last" ]; then
       echo "building $sha"
       rm -rf "$SRC"
       if ! git clone --quiet --single-branch --branch "$BRANCH" "$REPO" "$SRC"; then
